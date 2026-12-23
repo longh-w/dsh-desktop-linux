@@ -58,4 +58,26 @@ contextBridge.exposeInMainWorld('dshDesktop', {
   },
   // 让 dsh-lan-proxy.service 重新读白名单（systemctl --user restart）
   restartLanProxy: () => ipcRenderer.invoke('dsh:lan-proxy-restart'),
+
+  // ----- 服务地址配置（启动页/错误页用；main 侧会校验调用页必须是本地 file://）-----
+  serviceUrls: {
+    get: () => ipcRenderer.invoke('dsh:services-get'),
+    save: (payload) => {
+      if (!payload || typeof payload !== 'object' || !Array.isArray(payload.services)) {
+        return Promise.resolve({ ok: false, error: 'invalid payload' })
+      }
+      const services = payload.services.slice(0, 50).map((s) => ({
+        url: typeof s?.url === 'string' ? s.url.slice(0, 2048) : '',
+        remark: typeof s?.remark === 'string' ? s.remark.slice(0, 200) : '',
+        token: typeof s?.token === 'string' ? s.token.slice(0, 4096) : '',
+      }))
+      const enterUrl = typeof payload.enterUrl === 'string' ? payload.enterUrl.slice(0, 2048) : undefined
+      return ipcRenderer.invoke('dsh:services-save', { services, enterUrl })
+    },
+    enter: (url) => {
+      if (typeof url !== 'string') return Promise.resolve({ ok: false, error: 'invalid url' })
+      return ipcRenderer.invoke('dsh:service-enter', { url: url.slice(0, 2048) })
+    },
+    openLauncher: () => ipcRenderer.invoke('dsh:open-launcher'),
+  },
 })

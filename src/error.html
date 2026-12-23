@@ -3,20 +3,19 @@
 <head>
   <meta charset="UTF-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
-  <title>DSH Desktop — 启动中</title>
+  <title>DSH Desktop — 连接失败</title>
   <style>
     body {
       margin: 0; height: 100vh; display: flex; align-items: center; justify-content: center;
       background: #0d1117; color: #c9d1d9; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
     }
-    .card {
-      text-align: center; max-width: 540px; padding: 36px;
-    }
+    .card { text-align: center; max-width: 560px; padding: 36px; }
     h1 { font-size: 20px; margin: 0 0 8px; color: #4d6bfe; }
     p { font-size: 14px; line-height: 1.7; color: #8b949e; margin: 6px 0; }
-    code, kbd {
+    code {
       background: #161b22; padding: 2px 6px; border-radius: 4px; font-size: 13px;
       font-family: ui-monospace, SFMono-Regular, "SF Mono", monospace;
+      word-break: break-all;
     }
     .row { display: flex; gap: 12px; justify-content: center; margin-top: 20px; flex-wrap: wrap; }
     .btn {
@@ -27,131 +26,95 @@
     .btn:hover { background: #3b55e0; }
     .btn.secondary { background: #21262d; color: #c9d1d9; border: 1px solid #30363d; }
     .btn.secondary:hover { background: #30363d; }
-    .spinner {
-      display: inline-block; width: 14px; height: 14px;
-      border: 2px solid #4d6bfe; border-top-color: transparent;
-      border-radius: 50%; animation: spin 0.9s linear infinite;
-      vertical-align: middle; margin-right: 8px;
-    }
-    @keyframes spin { to { transform: rotate(360deg); } }
-    pre {
-      background: #161b22; padding: 12px; border-radius: 6px;
-      text-align: left; font-size: 12px; line-height: 1.55;
-      overflow-x: auto; color: #c9d1d9;
-    }
     .muted { color: #6e7681; font-size: 12px; }
     .badge {
       display: inline-block; padding: 2px 8px; border-radius: 999px;
       font-size: 11px; margin-right: 6px;
-      background: #21262d; color: #c9d1d9; border: 1px solid #30363d;
+      background: #da363333; border: 1px solid #da3633; color: #f85149;
     }
-    .badge.busy { background: #1f6feb33; border-color: #1f6feb; color: #58a6ff; }
-    .badge.fail { background: #da363333; border-color: #da3633; color: #f85149; }
-    .badge.ok   { background: #2ea04333; border-color: #2ea043; color: #56d364; }
+    .hint { margin-top: 16px; }
+    .service { margin-top: 12px; }
+    #detail-wrap { margin-top: 12px; }
   </style>
 </head>
 <body>
   <div class="card">
     <h1>DSH Desktop</h1>
     <p>
-      <span id="badge" class="badge busy">启动中</span>
-      <span id="phase-text">正在连接服务…</span>
+      <span class="badge">连接失败</span>
+      <span id="message">无法连接 DSH 服务</span>
     </p>
 
-    <div id="working">
-      <p><span class="spinner"></span><span id="action-text">等待主进程响应…</span></p>
-    </div>
+    <p class="service" id="service-wrap" style="display:none;">
+      <span id="remark"></span><br>
+      <code id="url"></code>
+    </p>
 
-    <div id="failed" style="display:none;">
-      <p>自动启动失败。你可以重试，或按下面的命令手动安装 / 启动：</p>
-      <pre id="manual-steps"></pre>
-      <p id="last-error-wrap" class="muted" style="display:none;">
-        最近错误：<br><code id="last-error"></code>
-      </p>
-    </div>
+    <p id="detail-wrap" class="muted" style="display:none;">
+      错误信息：<code id="detail"></code>
+    </p>
+
+    <p class="hint" id="hint">请确认 dsh 服务已启动，然后重试。</p>
 
     <div class="row">
       <button id="retry-btn" class="btn">重试</button>
-      <button id="copy-btn" class="btn secondary" style="display:none;">复制安装命令</button>
+      <button id="change-btn" class="btn secondary">更换服务地址</button>
     </div>
 
-    <p class="muted">服务地址：<code>http://127.0.0.1:3080</code></p>
+    <p class="muted" style="margin-top:20px;">
+      桌面端不会自动启动、安装或重启 dsh 服务。
+    </p>
   </div>
 
   <script>
     'use strict';
-    // 阶段文案（与 main.js installState.phase 对应）
-    const PHASE_TEXT = {
-      'starting-systemd': '正在通过 systemd 启动 dsh-web 服务…',
-      'starting-direct':   '正在直接启动 dsh web…',
-      'checking-cli':      '正在查找 dsh 命令…',
-      'installing':        '正在通过 npm 安装 dsh（首次安装约需 30 秒）…',
-      'installing-priv':   '需要管理员权限，正在弹窗授权安装…',
-      'waiting':           '服务进程已启动，等待端口就绪…',
-      'ready':             '服务已就绪，正在打开界面…',
-      'failed':            '自动启动失败',
-    };
     const $ = (id) => document.getElementById(id);
-    let lastSteps = [];
 
     function render(state) {
-      const phase = state.phase || 'idle';
-      const phaseText = PHASE_TEXT[phase] || state.message || phase;
-      $('phase-text').textContent = state.message || phaseText;
-      $('action-text').textContent = state.message || phaseText;
+      if (!state) return;
+      $('message').textContent = state.message || '无法连接 DSH 服务';
 
-      const badge = $('badge');
-      badge.className = 'badge';
-      if (phase === 'ready')        badge.classList.add('ok');   badge.textContent = '已就绪';
-      else if (phase === 'failed')  badge.classList.add('fail'); badge.textContent = '失败';
-      else                            badge.classList.add('busy'); badge.textContent = '启动中';
-
-      const isFailed = phase === 'failed';
-      $('working').style.display   = isFailed ? 'none' : '';
-      $('failed').style.display    = isFailed ? '' : 'none';
-
-      if (isFailed) {
-        lastSteps = state.manualSteps || [];
-        $('manual-steps').textContent = lastSteps.join('\n');
-        if (state.lastError) {
-          $('last-error-wrap').style.display = '';
-          $('last-error').textContent = state.lastError;
-        } else {
-          $('last-error-wrap').style.display = 'none';
-        }
-        $('copy-btn').style.display = lastSteps.length ? '' : 'none';
+      if (state.url) {
+        $('service-wrap').style.display = '';
+        $('remark').textContent = state.remark ? state.remark + ' · ' : '';
+        $('url').textContent = state.url;
+      } else {
+        $('service-wrap').style.display = 'none';
       }
-    }
 
-    async function copySteps() {
-      if (!lastSteps.length) return;
-      try {
-        await navigator.clipboard.writeText(lastSteps.join('\n'));
-        $('copy-btn').textContent = '已复制 ✓';
-        setTimeout(() => { $('copy-btn').textContent = '复制安装命令'; }, 1500);
-      } catch (e) {
-        // clipboard 可能没权限（HTTP 不可用），静默
+      if (state.lastError) {
+        $('detail-wrap').style.display = '';
+        $('detail').textContent = state.lastError;
+      } else {
+        $('detail-wrap').style.display = 'none';
+      }
+
+      if (state.authFailed) {
+        $('hint').textContent = '认证失败（401）。如果该地址使用 dsh 启动 token，token 可能已过期（dsh web 重启后 token 会变化）；请点「更换服务地址」并更新 token，或改用已有会话 Cookie。';
+      } else if (state.statusCode === 403) {
+        $('hint').textContent = '访问被拒绝（403）。该地址可能未被 dsh 服务信任（--trusted-host），或需要重新登录。';
+      } else {
+        $('hint').textContent = '请确认 dsh 服务已启动（例如你自行管理的 systemd 服务），然后重试。';
       }
     }
 
     $('retry-btn').addEventListener('click', () => {
-      // 切回 busy 显示
-      $('badge').className = 'badge busy';
-      $('badge').textContent = '启动中';
-      $('working').style.display = '';
-      $('failed').style.display = 'none';
-      $('action-text').textContent = '正在重试…';
+      $('message').textContent = '正在重新连接…';
       if (window.dshDesktop && window.dshDesktop.retryStart) window.dshDesktop.retryStart();
     });
-    $('copy-btn').addEventListener('click', copySteps);
 
-    // 订阅主进程状态
+    $('change-btn').addEventListener('click', () => {
+      if (window.dshDesktop && window.dshDesktop.serviceUrls) {
+        window.dshDesktop.serviceUrls.openLauncher();
+      }
+    });
+
     if (window.dshDesktop) {
       window.dshDesktop.getInstallState().then(render);
       window.dshDesktop.onInstallState(render);
     } else {
-      // 极端情况：preload 没注入。给个静态提示。
-      $('action-text').textContent = '内部桥接不可用，请重启桌面端。';
+      $('detail-wrap').style.display = '';
+      $('detail').textContent = '内部桥接不可用，请重启桌面端。';
     }
   </script>
 </body>

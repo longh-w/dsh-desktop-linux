@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+  <title>DSH Desktop — 选择服务地址</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh;
+      background: #0d1117; color: #c9d1d9;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      display: flex; justify-content: center; padding: 40px 16px;
+    }
+    .container { width: 100%; max-width: 720px; }
+    h1 { font-size: 22px; margin: 0 0 4px; color: #4d6bfe; }
+    h2 { font-size: 15px; margin: 0 0 12px; color: #c9d1d9; font-weight: 600; }
+    .sub { font-size: 13px; color: #8b949e; margin: 0 0 20px; }
+    .card {
+      background: #161b22; border: 1px solid #30363d; border-radius: 10px;
+      padding: 16px; margin-bottom: 16px;
+    }
+    .item {
+      display: flex; justify-content: space-between; gap: 12px; align-items: center;
+      padding: 12px 0; border-bottom: 1px solid #21262d;
+    }
+    .item:last-child { border-bottom: 0; }
+    .info { min-width: 0; }
+    .remark { font-size: 14px; color: #e6edf3; word-break: break-all; }
+    .url { font-size: 12px; color: #8b949e; font-family: ui-monospace, SFMono-Regular, "SF Mono", monospace; word-break: break-all; margin-top: 2px; }
+    .token-state { font-size: 11px; color: #6e7681; margin-top: 2px; }
+    .actions { display: flex; gap: 8px; flex-shrink: 0; }
+    button {
+      padding: 7px 14px; border-radius: 6px; border: 0; cursor: pointer;
+      font-size: 13px; background: #4d6bfe; color: #fff;
+    }
+    button:hover { background: #3b55e0; }
+    button.secondary { background: #21262d; color: #c9d1d9; border: 1px solid #30363d; }
+    button.secondary:hover { background: #30363d; }
+    button.danger { background: #3a1d1d; color: #f85149; border: 1px solid #5a2a2a; }
+    button.danger:hover { background: #4a2525; }
+    button:disabled { opacity: .6; cursor: default; }
+    label { display: block; font-size: 12px; color: #8b949e; margin-bottom: 12px; }
+    input {
+      display: block; width: 100%; margin-top: 5px; padding: 9px 10px;
+      background: #0d1117; color: #c9d1d9; border: 1px solid #30363d; border-radius: 6px;
+      font-size: 13px; font-family: ui-monospace, SFMono-Regular, "SF Mono", monospace;
+    }
+    input:focus { outline: none; border-color: #4d6bfe; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; }
+    .error { color: #f85149; font-size: 12px; min-height: 18px; margin: 10px 0 0; }
+    .muted { color: #6e7681; font-size: 12px; }
+    .hint { margin-top: -4px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>DSH Desktop</h1>
+    <p class="sub">选择要进入的 DSH 服务地址</p>
+
+    <div class="card">
+      <h2>已保存的服务</h2>
+      <div id="list"></div>
+      <p id="empty" class="muted">还没有保存的服务地址，请在下方填写。</p>
+    </div>
+
+    <div class="card">
+      <h2 id="form-title">添加服务地址</h2>
+      <label>备注
+        <input id="remark" maxlength="200" placeholder="例如：公司服务器 / 本机系统服务">
+      </label>
+      <label>URL
+        <input id="url" maxlength="2048" placeholder="http://127.0.0.1:3080/ 或带 ?token= 的完整地址">
+      </label>
+      <label>Token（可选）
+        <input id="token" type="password" maxlength="4096" placeholder="粘贴带 ?token= 的地址会自动拆出 token">
+      </label>
+      <p class="muted hint">可直接粘贴 dsh web 打印的带 ?token= 的完整地址，token 会单独保存并掩码显示；token 每次 dsh 重启都会变化。</p>
+      <div class="row">
+        <button id="save-btn">保存</button>
+        <button id="save-enter-btn">保存并进入</button>
+        <button id="cancel-btn" class="secondary" style="display:none;">取消编辑</button>
+      </div>
+      <p id="error" class="error"></p>
+    </div>
+  </div>
+
+  <script>
+    'use strict';
+    const $ = (id) => document.getElementById(id);
+    const api = window.dshDesktop && window.dshDesktop.serviceUrls;
+    const formTitle = $('form-title');
+    let services = [];
+    let editingUrl = null;
+    let busy = false;
+
+    function showError(msg) {
+      $('error').textContent = msg || '';
+    }
+
+    function resetForm() {
+      editingUrl = null;
+      formTitle.textContent = '添加服务地址';
+      $('remark').value = '';
+      $('url').value = '';
+      $('token').value = '';
+      $('cancel-btn').style.display = 'none';
+      showError('');
+    }
+
+    function fillForm(service) {
+      editingUrl = service.url;
+      formTitle.textContent = '编辑服务地址';
+      $('remark').value = service.remark || '';
+      $('url').value = service.url;
+      $('token').value = service.token || '';
+      $('cancel-btn').style.display = '';
+      showError('');
+    }
+
+    function setBusy(on) {
+      busy = on;
+      $('save-btn').disabled = on;
+      $('save-enter-btn').disabled = on;
+    }
+
+    async function persist(nextServices, enterUrl) {
+      const payload = { services: nextServices };
+      if (enterUrl) payload.enterUrl = enterUrl;
+      const res = await api.save(payload);
+      if (!res || !res.ok) {
+        showError((res && res.error) || '保存失败');
+        return null;
+      }
+      services = Array.isArray(res.services) ? res.services : nextServices;
+      render();
+      return res;
+    }
+
+    function render() {
+      const list = $('list');
+      list.textContent = '';
+      $('empty').style.display = services.length === 0 ? '' : 'none';
+
+      services.forEach((service) => {
+        const item = document.createElement('div');
+        item.className = 'item';
+
+        const info = document.createElement('div');
+        info.className = 'info';
+
+        const remark = document.createElement('div');
+        remark.className = 'remark';
+        let host = service.url;
+        try { host = new URL(service.url).host } catch (e) { /* keep url */ }
+        remark.textContent = service.remark || host;
+
+        const url = document.createElement('div');
+        url.className = 'url';
+        url.textContent = service.url;
+
+        const tokenState = document.createElement('div');
+        tokenState.className = 'token-state';
+        tokenState.textContent = service.token ? 'Token 已设置' : 'Token 未设置（使用已保存 Cookie 或本机免 token 认证）';
+
+        info.appendChild(remark);
+        info.appendChild(url);
+        info.appendChild(tokenState);
+
+        const actions = document.createElement('div');
+        actions.className = 'actions';
+
+        const enterBtn = document.createElement('button');
+        enterBtn.textContent = '进入';
+        enterBtn.addEventListener('click', async () => {
+          if (busy) return;
+          setBusy(true);
+          showError('');
+          const res = await api.enter(service.url);
+          if (!res || !res.ok) {
+            setBusy(false);
+            showError((res && res.error) || '进入失败');
+          }
+        });
+
+        const editBtn = document.createElement('button');
+        editBtn.className = 'secondary';
+        editBtn.textContent = '编辑';
+        editBtn.addEventListener('click', () => {
+          fillForm(service);
+          $('url').focus();
+        });
+
+        const delBtn = document.createElement('button');
+        delBtn.className = 'danger';
+        delBtn.textContent = '删除';
+        delBtn.addEventListener('click', async () => {
+          if (busy) return;
+          const name = service.remark || service.url;
+          if (!window.confirm('删除服务地址「' + name + '」？')) return;
+          setBusy(true);
+          const next = services.filter((s) => s.url !== service.url);
+          const res = await persist(next);
+          setBusy(false);
+          if (res && res.ok && editingUrl === service.url) resetForm();
+        });
+
+        actions.appendChild(enterBtn);
+        actions.appendChild(editBtn);
+        actions.appendChild(delBtn);
+
+        item.appendChild(info);
+        item.appendChild(actions);
+        list.appendChild(item);
+      });
+    }
+
+    async function save(enter) {
+      if (busy) return;
+      showError('');
+      const remark = $('remark').value.trim();
+      const url = $('url').value.trim();
+      const token = $('token').value.trim();
+      if (!url) {
+        showError('请填写 URL');
+        return;
+      }
+      if (!api) {
+        showError('内部桥接不可用，请重启桌面端');
+        return;
+      }
+      const entry = { url, remark, token };
+      const next = services.slice();
+      if (editingUrl) {
+        const index = next.findIndex((s) => s.url === editingUrl);
+        if (index >= 0) next[index] = entry;
+        else next.push(entry);
+      } else {
+        next.push(entry);
+      }
+      setBusy(true);
+      const res = await persist(next, enter ? url : undefined);
+      if (!res || !res.ok) {
+        setBusy(false);
+        return;
+      }
+      resetForm();
+      if (!enter) {
+        setBusy(false);
+        render();
+      } else if (!res.entering) {
+        setBusy(false);
+        showError('已保存，但未能匹配到该地址');
+      }
+      // enter: 主进程会加载目标地址，本页即将被替换
+    }
+
+    $('save-btn').addEventListener('click', () => save(false));
+    $('save-enter-btn').addEventListener('click', () => save(true));
+    $('cancel-btn').addEventListener('click', resetForm);
+
+    async function init() {
+      if (!api) {
+        showError('内部桥接不可用，请重启桌面端');
+        return;
+      }
+      const res = await api.get();
+      if (!res || !res.ok) {
+        showError((res && res.error) || '读取服务地址失败');
+        return;
+      }
+      services = Array.isArray(res.services) ? res.services : [];
+      render();
+    }
+    init();
+  </script>
+</body>
+</html>

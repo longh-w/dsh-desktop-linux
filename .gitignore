@@ -1,25 +1,51 @@
+# 依赖与包管理器缓存（不提交）
 node_modules/
+.pnpm-store/
+.yarn/
+.pnp
+.pnp.*
+.npm/
+.npmrc.local
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+*.log
+
+# 构建产物（不提交）
 dist/
 out/
-*.log
-.DS_Store
+release/
+.cache/
+.electron-builder/
+*.AppImage
+*.deb
+*.rpm
+*.snap
+*.flatpak
+*.tar.gz
+*.zip
+*.tsbuildinfo
+.eslintcache
+coverage/
+.nyc_output/
+
+# 本地编辑器 / 系统文件（不提交）
 .vscode/
 .idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
 
-# local build artefacts
+# 本地环境 / 密钥（不提交）
+.env
+.env.*
+
+# 本地构建资源（不提交）
 build/icon.png
 build/icon512.png
 build/icon.icns
 build/icon.ico
 build/installerIcon.*
-
-# secrets
-.env
-.env.*
-
-# electron-builder output
-release/
-
-# yarn / npm cache
-.yarn/
-.pnp.*

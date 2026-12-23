@@ -1,47 +1,40 @@
 #!/usr/bin/env bash
-# install.sh — 一键准备 DSH Desktop Linux 的所有依赖。
+# install.sh — 一键准备 DSH Desktop Linux 的依赖。
 #
-# 默认只做"必需"的准备（DSH 后端 + GUI 客户端插件 + 首次起一次让
-# credentials 落地）。可选步骤通过 flag 启用：
+# 默认只做"必需"的准备（DSH 后端 + GUI 客户端插件）。安装脚本不会安装、
+# 启用或启动 dsh-web 服务——dsh 服务由你自己管理（例如系统级 systemd）。
+# 可选步骤通过 flag 启用：
 #
-#   --with-systemd    安装并启用 systemd 用户单元（DSH Web 后台守护，
-#                     失败自动重启。推荐用于长时间挂着的桌面环境）
 #   --with-autostart  安装 XDG autostart 桌面项（开机启动桌面端）
 #   --with-lan-proxy  安装 LAN 反向代理（让 dsh 从局域网内可访问）
 #                     搭配 --lan-host=<本机 LAN IP> 和 --lan-client=<允许访问的 IP>
-#   --no-launch       不自动起 dsh web（自己控制时机）
 #
 # 一行安装：
-#   curl -fsSL https://raw.githubusercontent.com/TerebiSAMA/dsh-desktop-linux/main/install.sh | bash -s -- --with-systemd
+#   curl -fsSL https://raw.githubusercontent.com/TerebiSAMA/dsh-desktop-linux/main/install.sh | bash -s --
 #
 # 也可以克隆后本地跑：
 #   git clone https://github.com/TerebiSAMA/dsh-desktop-linux.git
-#   cd dsh-desktop-linux && bash install.sh --with-systemd
+#   cd dsh-desktop-linux && bash install.sh
 #
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || pwd)"
 PROFILE_DIR="$HOME/.dsh/profiles/web/node_modules/@deepseek-ai"
 PATCH_FILE="$HOME/.dsh/profiles/web/cordis.patch.yml"
-SYSTEMD_DIR="$HOME/.config/systemd/user"
 AUTOSTART_DIR="$HOME/.config/autostart"
 
-WITH_SYSTEMD=0
 WITH_AUTOSTART=0
 WITH_LAN_PROXY=0
-NO_LAUNCH=0
 LAN_HOST=""
 LAN_CLIENT=""
 for arg in "$@"; do
   case "$arg" in
-    --with-systemd)   WITH_SYSTEMD=1 ;;
     --with-autostart) WITH_AUTOSTART=1 ;;
     --with-lan-proxy) WITH_LAN_PROXY=1 ;;
     --lan-host=*)     LAN_HOST="${arg#--lan-host=}" ;;
     --lan-client=*)   LAN_CLIENT="${arg#--lan-client=}" ;;
-    --no-launch)      NO_LAUNCH=1 ;;
     -h|--help)
-      sed -n '2,18p' "$0"; exit 0 ;;
+      sed -n '2,17p' "$0"; exit 0 ;;
     *) echo "未知参数: $arg" >&2; exit 2 ;;
   esac
 done
@@ -114,32 +107,7 @@ if [ -d "$REPO_ROOT/plugins" ]; then
   fi
 fi
 
-# ---------- 4. systemd 用户单元 ----------
-if [ "$WITH_SYSTEMD" = 1 ]; then
-  say "安装 systemd 用户单元（DSH Web 后台守护）"
-  if [ -d "$REPO_ROOT/extra/systemd" ]; then
-    mkdir -p "$SYSTEMD_DIR"
-    for svc in "$REPO_ROOT/extra/systemd"/*.service; do
-      [ -f "$svc" ] || continue
-      unit=$(basename "$svc")
-      cp "$svc" "$SYSTEMD_DIR/"
-      ok "$unit"
-    done
-    systemctl --user daemon-reload
-    if systemctl --user enable dsh-web.service 2>/dev/null; then
-      ok "已 enable dsh-web.service"
-    fi
-    if systemctl --user restart dsh-web.service 2>/dev/null; then
-      ok "已 restart dsh-web.service"
-    else
-      warn "systemctl --user restart 失败，可能 lingering 没开；用 'loginctl enable-linger $USER' 开启"
-    fi
-  else
-    warn "$REPO_ROOT/extra/systemd 不存在，跳过"
-  fi
-fi
-
-# ---------- 5. XDG autostart ----------
+# ---------- 4. XDG autostart ----------
 if [ "$WITH_AUTOSTART" = 1 ]; then
   say "安装 XDG autostart（开机启动桌面端）"
   if [ -d "$REPO_ROOT/extra/autostart" ]; then
@@ -155,39 +123,7 @@ if [ "$WITH_AUTOSTART" = 1 ]; then
   fi
 fi
 
-# ---------- 6. 首次启动 dsh web 让 credentials 落地 ----------
-if [ "$NO_LAUNCH" = 1 ]; then
-  say "跳过首次启动 dsh web（--no-launch）"
-else
-  say "首次启动 dsh web（落地 credentials.yaml）"
-  if ! curl -sf -o /dev/null http://127.0.0.1:3080/ 2>/dev/null; then
-    if command -v dsh >/dev/null 2>&1; then
-      ( nohup dsh web --no-open >/dev/null 2>&1 & echo $! > /tmp/dsh-install.pid ) || true
-      for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-        sleep 1
-        if curl -sf -o /dev/null http://127.0.0.1:3080/ 2>/dev/null; then
-          ok "DSH Web 已起 (端口 3080)"
-          break
-        fi
-      done
-      if [ -f /tmp/dsh-install.pid ]; then
-        kill "$(cat /tmp/dsh-install.pid)" 2>/dev/null || true
-        rm -f /tmp/dsh-install.pid
-      fi
-      if [ -f "$HOME/.dsh/.credentials.yaml" ]; then
-        ok "credentials.yaml 已落地（桌面端可免 token 认证）"
-      else
-        warn "DSH Web 没起来 / credentials 未落地，请手动 'dsh web' 跑一次"
-      fi
-    else
-      warn "找不到 dsh 命令，跳过首次启动"
-    fi
-  else
-    ok "DSH Web 已在跑（端口 3080）"
-  fi
-fi
-
-# ---------- 7. LAN 反向代理（--with-lan-proxy） ----------
+# ---------- 5. LAN 反向代理（--with-lan-proxy） ----------
 if [ "$WITH_LAN_PROXY" = 1 ]; then
   say "安装 LAN 反向代理（dsh-lan-proxy）"
   if [ -z "$LAN_HOST" ] || [ -z "$LAN_CLIENT" ]; then
@@ -208,19 +144,11 @@ if [ "$WITH_LAN_PROXY" = 1 ]; then
     ok "systemd 单元已写好: ~/.config/systemd/user/dsh-lan-proxy.service"
     ok "  DSH_LAN_HOST=$LAN_HOST  DSH_ALLOWED_REMOTE=$LAN_CLIENT"
 
-    # 让 dsh 信任 LAN 端（drop-in）
-    if [ -d "$HOME/.config/systemd/user/dsh-web.service.d" ] || mkdir -p "$HOME/.config/systemd/user/dsh-web.service.d"; then
-      sed -e "s|<LAN_IP>|$LAN_HOST|g" \
-        "$REPO_ROOT/extra/systemd/dsh-web.service.d/public-bind.conf.example" \
-        > "$HOME/.config/systemd/user/dsh-web.service.d/public-bind.conf"
-      ok "dsh-web drop-in: ~/.config/systemd/user/dsh-web.service.d/public-bind.conf"
-    fi
-
     # 启用并启动
     systemctl --user daemon-reload
     systemctl --user enable --now dsh-lan-proxy-env.service 2>/dev/null && ok "dsh-lan-proxy-env.service 已启用"
     systemctl --user enable --now dsh-lan-proxy.service 2>/dev/null && ok "dsh-lan-proxy.service 已启用"
-    systemctl --user restart dsh-web.service 2>/dev/null && ok "dsh-web.service 已重启（加载 --trusted-host）"
+    warn "桌面端/安装脚本不再管理 dsh-web.service：请在你自己的 dsh-web 服务配置里加上 --trusted-host $LAN_HOST:5080 并自行重启它"
 
     # firewalld 提示
     if command -v firewall-cmd >/dev/null 2>&1; then
@@ -237,7 +165,7 @@ if [ "$WITH_LAN_PROXY" = 1 ]; then
   fi
 fi
 
-# ---------- 8. 桌面图标（~/Desktop/dsh-desktop-linux.desktop） ----------
+# ---------- 6. 桌面图标（~/Desktop/dsh-desktop-linux.desktop） ----------
 # 期望在没有 X server 的服务器上也能跑，所以只在桌面目录真的存在时才生成。
 # 桌面目录遵循 XDG 标准，且不同语言 locale 下名字不同（~/Desktop / ~/桌面 /
 # ~/Bureau / ...），用 xdg-user-dir 找最稳。
@@ -365,6 +293,6 @@ cat <<'EOF'
 下一步：
   - 双击桌面图标 / 运行已下载的 AppImage/deb/rpm
   - 或者从源码运行：cd 仓库 && npm start
-  - 或用 --with-systemd 时：systemctl --user status dsh-web 看后台服务
+  - 桌面端不管理 dsh-web 服务：请自行启动/管理你的 dsh 服务，并在桌面端填写它的访问地址
 
 EOF

@@ -8,30 +8,33 @@
 
 `dsh-desktop-linux` is an Electron shell wrapping the
 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
-Web GUI (`http://127.0.0.1:3080`). It gives you:
+Web GUI (with a configurable service address). It gives you:
 
 - 🪟 Standalone window + system tray
 - 🔔 Task-status signal → tray LED (done / ask / fail)
 - 🚀 Autostart on login (XDG autostart)
-- 🔐 Self-signed cookie auth — no token to copy
+- 🔗 Service URL manager: fill/choose the DSH address at startup, with remarks and
+  dsh launch tokens; the desktop app **never starts, installs or restarts** dsh
+- 🔐 Auth: exchanges dsh launch tokens for session cookies; self-signs a cookie
+  when local credentials are readable
 - 🔄 Auto-update via GitHub Releases
 
 ## One-line install (recommended)
 
-One command sets up everything: DSH backend + GUI client plugins + optional
-systemd watchdog + optional XDG autostart + first-run credentials.
+One command sets up the dependencies: DSH backend + GUI client plugins + optional
+XDG autostart + optional LAN proxy. The installer **does not** install, enable or
+start any `dsh-web` service — manage dsh yourself:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/TerebiSAMA/dsh-desktop-linux/main/install.sh | bash -s -- --with-systemd
+curl -fsSL https://raw.githubusercontent.com/TerebiSAMA/dsh-desktop-linux/main/install.sh | bash -s --
 ```
 
 Flags:
 
 | flag | what it does |
 |---|---|
-| `--with-systemd` | install + enable systemd user unit (DSH Web watchdog with auto-restart) |
 | `--with-autostart` | install XDG autostart entry (boot into the desktop client) |
-| `--no-launch` | don't auto-start `dsh web` after install |
+| `--with-lan-proxy` | install the LAN reverse proxy (with `--lan-host=` and `--lan-client=`) |
 
 After it finishes, launch the desktop client via whichever package you grabbed
 (double-click the icon / `./DSH-Desktop-*.AppImage` / `sudo dnf install ./...rpm`
@@ -43,25 +46,20 @@ On success the script also drops a `dsh-desktop-linux.desktop` launcher into
 AppImage, or a wrapper that does `cd <repo> && npm start`). Headless hosts
 without `~/Desktop` are skipped without error.
 
-## Startup flow (zero-config)
+## Startup flow
 
-After a double-click, the desktop client walks through this state machine automatically:
+The desktop app decides what to open from `~/.config/dsh-desktop/config.json`:
 
-1. Probe `http://127.0.0.1:3080`; if reachable, load the GUI
-2. Not reachable → try `systemctl --user start dsh-web` (if you have the template installed)
-3. Still down → look up `dsh` in `PATH`
-4. No `dsh` → run `npm install -g @deepseek-ai/dsh`; if it fails, retry with `pkexec`
-5. Once installed → run `dsh web`, then poll until the port is ready
-6. All paths exhausted → error page shows manual install commands and the last error,
-   with a one-click "copy" button
-
-**Prerequisites**: `node` + `npm` on PATH. `pkexec` is needed for the privileged install
-attempt (ships with most distros).
+1. No saved addresses → show the launcher page (remark / URL / Token)
+2. Exactly one address → probe it and open it directly
+3. Multiple addresses → show the launcher page on every start and let you choose
+4. Unreachable or auth failure → error page with retry / change address
+5. The desktop app **never** starts, installs or restarts `dsh-web`; run and manage
+   your dsh service yourself
 
 ## Optional: pre-install manually
 
-You usually don't need to — the desktop will install everything itself. But if you want
-to manage the backend yourself:
+The desktop app is only a shell; you need your own dsh web service:
 
 1. Install from npm and run `dsh web`
    ```bash
@@ -69,11 +67,13 @@ to manage the backend yourself:
    dsh web
    ```
 2. Or run from a source-tree build (see upstream `deepseek-ai/deepseek-harness`)
-3. Or keep it under a systemd user service (template in `extra/systemd/dsh-web.service`)
+3. Or keep it under system-level systemd (or whatever you already use); this repo
+   no longer ships a user-level dsh-web unit
 
-**Before first launch** make sure `dsh web` has been started at least once — it writes the
-browser-session secret to `~/.dsh/.credentials.yaml`, which the desktop app needs for
-self-signed cookie auth.
+**Before first launch**: for local no-token auth, make sure `dsh web` has been started
+at least once — it writes the browser-session secret to `~/.dsh/.credentials.yaml`.
+You can also paste the `?token=` URL printed by `dsh web` into the launcher; the app
+splits out the token and uses it to sign in (the token changes on every dsh restart).
 
 ## Install
 
@@ -134,17 +134,21 @@ $EDITOR ~/.config/systemd/user/dsh-lan-proxy.service
 #   Environment=DSH_LAN_HOST=192.168.x.y          ← this host's LAN IP
 #   Environment=DSH_ALLOWED_REMOTE=192.168.x.z     ← client IP(s) allowed in (comma-separated)
 
-# Tell dsh to trust the LAN authority (drop-in override)
-mkdir -p ~/.config/systemd/user/dsh-web.service.d
-cp extra/systemd/dsh-web.service.d/public-bind.conf.example \
-   ~/.config/systemd/user/dsh-web.service.d/public-bind.conf
-$EDITOR ~/.config/systemd/user/dsh-web.service.d/public-bind.conf
-#   Replace <LAN_IP> with this host's LAN IP (must match DSH_LAN_HOST)
-
 systemctl --user daemon-reload
 systemctl --user enable --now dsh-lan-proxy-env.service
 systemctl --user enable --now dsh-lan-proxy.service
-systemctl --user restart dsh-web.service
+```
+
+**Tell dsh to trust the LAN authority**: this repo no longer writes a dsh-web
+systemd drop-in, nor manages/restarts dsh-web. Add `--trusted-host <LAN_IP>:5080`
+to your own dsh-web service (`<LAN_IP>` must match `DSH_LAN_HOST`) and restart it
+yourself. For example (adjust unit paths/names to your setup):
+
+```ini
+# /etc/systemd/system/dsh-web.service.d/public-bind.conf
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/dsh web --no-open --trusted-host 192.168.x.y:5080
 ```
 
 ### firewalld (strongly recommended)
@@ -267,48 +271,51 @@ npm run dist        # AppImage + deb + rpm into dist/
 
 ```
 src/
-  main.js          # main process: window, tray, autostart, self-signed cookie
-  preload.js       # context-isolated IPC bridge
-  error.html       # fallback when the Web service is unreachable
+  main.js          # main process: window, tray, autostart, service URLs, auth cookie
+  preload.js       # context-isolated IPC bridge (including service URL management)
+  launcher.html    # startup page: choose / fill / manage DSH service URLs
+  error.html       # error page for unreachable service / auth failure
 assets/
   *.png            # app icon + tray state frames
 tools/
   gen-tray-assets.py  # tray frame generator (skin x state x DPI)
 plugins/           # DSH GUI client plugin backups (not desktop code)
-install.sh         # one-line installer (backend + plugins + systemd + autostart)
+install.sh         # one-line installer (backend + plugins + autostart; never manages dsh)
 .github/workflows/
   release.yml      # build AppImage / deb / rpm
 extra/
-  systemd/         # systemd user unit template (optional)
+  systemd/         # systemd user unit templates for the LAN proxy (optional)
   autostart/       # XDG autostart template (optional)
 ```
 
 ## FAQ
 
-### Double-click shows "systemctl --user status dsh-web"
+### "Connection failed" after launch
 
-Means the DSH Web service is not running. Check:
+The desktop app does not start dsh services. Make sure your own dsh-web service
+is running:
 
 ```bash
-systemctl --user status dsh-web   # if you set up the unit
+systemctl status dsh-web          # system-level unit (use your actual unit name)
 curl http://127.0.0.1:3080/        # direct probe
 ```
 
-If the service isn't running but you installed `@deepseek-ai/dsh` via npm,
-just run `dsh web` directly. The desktop app will also try to bring it up
-automatically (systemd unit first, then `dsh web` via PATH as a fallback).
+Also make sure the URL saved on the launcher page matches the port the service
+listens on; use **Retry** or **Change service address** on the error page.
 
-### Self-signed cookie doesn't work
+### Login/auth fails (401) or the token stops working
 
-Run `dsh web` at least once manually before opening the desktop, so the
-browser-session secret lands in `~/.dsh/.credentials.yaml`. If the secret is
-lost, delete the file and restart `dsh web`.
+`dsh web`'s launch token changes on every restart. Edit the address on the
+launcher page and paste a fresh `?token=` URL (or update only the Token field).
+Local no-token auth requires the desktop user to read the same
+`~/.dsh/.credentials.yaml` as the service; if the secret is lost, restart
+`dsh web` to regenerate it, or just use a token.
 
 ### Service start steals focus from my minimized browser
 
 If you start the service directly with `dsh web`, it auto-opens the default
-browser. Pass `--no-open` (or use the unit template under `extra/systemd/`)
-to keep the desktop app as the only UI.
+browser. Pass `--no-open` in your service command to keep the desktop app as
+the only UI.
 
 ## License
 

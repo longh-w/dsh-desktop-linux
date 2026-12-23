@@ -7,32 +7,33 @@
 ## 它是什么
 
 `dsh-desktop-linux` 是 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
-Web GUI 的 Electron 桌面壳。它把 DSH Web 服务 (`http://127.0.0.1:3080`) 装进一个独立的桌面窗口，
+Web GUI 的 Electron 桌面壳。它把 DSH Web GUI 装进一个独立的桌面窗口（服务地址可配置），
 提供：
 
 - 🪟 独立窗口 + 系统托盘
 - 🎨 托盘图标三套皮肤（蓝/黑/白），右键菜单切换
 - 🔔 任务状态信号 → 托盘光条（完成 / 提问 / 失败）
 - 🚀 开机自启（XDG autostart）
-- 🔐 自动认证：免 token 打开 DSH Web（自签名 cookie）
+- 🔗 服务地址管理：启动时填写/选择 DSH 地址，支持备注和 dsh 启动 token；
+  桌面端**不启动、安装或重启** dsh 服务
+- 🔐 认证：支持 dsh 启动 token 兑换会话 Cookie；本机 credentials 可读时自动签 cookie
 - 🔄 自动更新：检测 GitHub Releases 后台静默升级
 
 ## 一键安装（推荐）
 
-一行命令装好所有依赖（DSH 后端 + GUI 客户端插件 + 可选 systemd 守护
-+ 可选开机自启 + 首次启动落 credentials）：
+一行命令装好依赖（DSH 后端 + GUI 客户端插件 + 可选开机自启 + 可选 LAN 代理）。
+安装脚本**不会**安装、启用或启动 dsh-web 服务，dsh 服务由你自己管理：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/TerebiSAMA/dsh-desktop-linux/main/install.sh | bash -s -- --with-systemd
+curl -fsSL https://raw.githubusercontent.com/TerebiSAMA/dsh-desktop-linux/main/install.sh | bash -s --
 ```
 
-可选 flag：
+可选标志：
 
 | flag | 作用 |
 |---|---|
-| `--with-systemd` | 安装并启用 systemd 用户单元（DSH Web 后台守护 + 失败自动重启） |
 | `--with-autostart` | 安装 XDG autostart（开机启动桌面端） |
-| `--no-launch` | 不自动启动 dsh web（自己控制时机） |
+| `--with-lan-proxy` | 安装 LAN 反向代理（配合 `--lan-host=` 和 `--lan-client=`） |
 
 跑完后用对应的方式启动桌面端（双击图标 / `./DSH-Desktop-*.AppImage`
 / `sudo dnf install ./...rpm` —— 见下文"安装"章节）。脚本可以重复跑，
@@ -42,23 +43,19 @@ curl -fsSL https://raw.githubusercontent.com/TerebiSAMA/dsh-desktop-linux/main/i
 Exec 字段会自动检测 `/opt/...`、`/usr/bin/...`、AppImage 等常见安装路径）——
 headless 服务器（没有 `~/Desktop`）会跳过这步，其他平台图标都可正常启动。
 
-## 启动流程（傻瓜式）
+## 启动流程
 
-双击图标后，桌面端会按下面顺序自动把一切准备好：
+桌面端启动时按配置决定进入方式（配置在 `~/.config/dsh-desktop/config.json`）：
 
-1. 探测 `http://127.0.0.1:3080`，通了就直接进 GUI
-2. 没通 → 试 `systemctl --user start dsh-web`（你装了用户单元的话）
-3. 还起不来 → 在 PATH 里找 `dsh`
-4. 没有 `dsh` → 跑 `npm install -g @deepseek-ai/dsh`（失败会试 `pkexec` 提权安装）
-5. 装好后跑 `dsh web`，轮询等待端口就绪
-6. 都失败 → 错误页显示手动安装步骤和最近错误日志，可以一键复制
-
-**前提**：系统里有 `node` 和 `npm`（提权安装还需要 `pkexec`，多数发行版自带）。
+1. 没有已保存的地址 → 显示启动页，填写备注 / URL / Token
+2. 只有 1 个地址 → 直接探测并进入该地址
+3. 有多个地址 → 每次启动都显示启动页，由你选择进入哪一个
+4. 地址不可达/认证失败 → 显示错误页，可重试或更换服务地址
+5. 桌面端**不会**启动、安装或重启 dsh-web 服务；请自行启动你的 dsh 服务
 
 ## 可选：预先手动准备
 
-桌面端本身是壳，**但会自动安装和启动后端**，所以通常**不需要**任何手工操作。
-如果你想接管：
+桌面端本身是壳，需要你自己提供 dsh web 服务：
 
 1. 从 npm 安装并跑 `dsh web`
    ```bash
@@ -66,10 +63,11 @@ headless 服务器（没有 `~/Desktop`）会跳过这步，其他平台图标�
    dsh web
    ```
 2. 或从源码树跑（参考上游 `deepseek-ai/deepseek-harness` 文档）
-3. 或用 systemd 用户单元持续托管（见 `extra/systemd/dsh-web.service`）
+3. 或由系统级 systemd（或你现有的方式）持续托管；本仓库不再提供 user 级 dsh-web 单元
 
-**首次启动前**请确保 `dsh web` 至少启动过一次 —— 它会在 `~/.dsh/.credentials.yaml` 里写入
-浏览器会话密钥，桌面端靠它免 token 认证。
+**首次启动前**：如果使用本机免 token 认证，请确保 `dsh web` 至少启动过一次 —— 它会在
+`~/.dsh/.credentials.yaml` 里写入浏览器会话密钥。也可以直接把 `dsh web` 打印的带
+`?token=` 的地址粘贴到启动页，桌面端会拆出 token 并用于登录（token 每次 dsh 重启都会变化）。
 
 ## 安装
 
@@ -127,17 +125,21 @@ $EDITOR ~/.config/systemd/user/dsh-lan-proxy.service
 #   Environment=DSH_LAN_HOST=192.168.x.y          ← 这台机器的 LAN IP
 #   Environment=DSH_ALLOWED_REMOTE=192.168.x.z     ← 允许访问的客户端 IP（逗号分隔）
 
-# 让 dsh 信任 LAN 端的来源（drop-in）
-mkdir -p ~/.config/systemd/user/dsh-web.service.d
-cp extra/systemd/dsh-web.service.d/public-bind.conf.example \
-   ~/.config/systemd/user/dsh-web.service.d/public-bind.conf
-$EDITOR ~/.config/systemd/user/dsh-web.service.d/public-bind.conf
-#   把 <LAN_IP> 替换成这台机器的 LAN IP（必须和 DSH_LAN_HOST 一致）
-
 systemctl --user daemon-reload
 systemctl --user enable --now dsh-lan-proxy-env.service
 systemctl --user enable --now dsh-lan-proxy.service
-systemctl --user enable --now dsh-web.service   # 已装过的就 restart
+```
+
+**让 dsh 信任 LAN 端**：本仓库不再写入 dsh-web 的 systemd drop-in，也不再
+管理/重启 dsh-web。请在你自己的 dsh-web 服务单元里加上
+`--trusted-host <LAN_IP>:5080`（`<LAN_IP>` 必须和 `DSH_LAN_HOST` 一致），
+然后自行重启该服务。例如（系统级 unit 的路径和单元名按你的实际情况调整）：
+
+```ini
+# /etc/systemd/system/dsh-web.service.d/public-bind.conf
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/dsh web --no-open --trusted-host 192.168.x.y:5080
 ```
 
 ### firewalld 限制访问源 IP（强烈推荐）
@@ -248,46 +250,49 @@ npm run dist        # 出 AppImage + deb + rpm 到 dist/
 
 ```
 src/
-  main.js          # 主进程（窗口、托盘、自启、自认证 cookie）
-  preload.js       # 渲染进程桥（白名单 IPC）
-  error.html       # 服务失联时的兜底页
+  main.js          # 主进程（窗口、托盘、自启、服务地址配置、认证 cookie）
+  preload.js       # 渲染进程桥（白名单 IPC，含服务地址管理）
+  launcher.html    # 启动页：选择/填写/管理 DSH 服务地址
+  error.html       # 服务不可达/认证失败时的错误页
 assets/
   *.png            # 应用图标 + 托盘各状态帧
 tools/
   gen-tray-assets.py  # 托盘图标生成脚本（蓝/黑/白 × 状态 × DPI）
 plugins/           # DSH GUI 客户端插件备份（非桌面端代码，仅作参考/重装）
-install.sh         # 一键安装脚本（后端 + 插件 + systemd + autostart）
+install.sh         # 一键安装脚本（后端 + 插件 + autostart；不管理 dsh 服务）
 .github/workflows/
   release.yml      # 出 AppImage / deb / rpm
 extra/
-  systemd/         # 用户级 systemd 单元模板（可选）
+  systemd/         # LAN 反向代理的 systemd 用户单元模板（可选）
   autostart/       # XDG autostart 模板（可选）
 ```
 
 ## 常见问题
 
-### 双击图标弹出"systemctl --user status dsh-web"
+### 启动后显示"连接失败"
 
-意味着 DSH Web 服务没在运行。检查：
+桌面端不会自动启动 dsh 服务。请确认你自己的 dsh-web 服务在运行：
 
 ```bash
-systemctl --user status dsh-web   # 如果装了单元
+systemctl status dsh-web          # 系统级单元（单元名按你的实际情况）
 curl http://127.0.0.1:3080/        # 直接探活
 ```
 
-如果服务未启动但 npm 装了 `@deepseek-ai/dsh`，直接跑 `dsh web` 即可。
-桌面端也会在探测失败时自动尝试拉起服务（systemd 单元 → PATH 兜底）。
+同时确认启动页里填写的服务地址与实际运行的端口一致；在错误页点"重试"或
+"更换服务地址"。
 
-### 自认证 cookie 没生效
+### 登录/认证失败（401）或 token 不生效
 
-打开桌面前需要先手动跑过至少一次 `dsh web`，让浏览器会话密钥落地到
-`~/.dsh/.credentials.yaml`。如果密钥丢了，删这个文件后重启 `dsh web` 即可。
+`dsh web` 的启动 token 每次重启都会变化。在启动页编辑对应地址，粘贴新的带
+`?token=` 的地址（或只更新 Token 字段）。本机免 token 认证需要桌面用户能读到
+与服务一致的 `~/.dsh/.credentials.yaml`；密钥丢了就重启 `dsh web` 让它重新生成，
+或直接改用 token。
 
 ### 服务启动时把默认浏览器也打开了
 
-如果是用上游 npm 包直接 `dsh web` 起的，可以在服务文件里加 `--no-open`，
-桌面端就不会跟你的 Firefox 抢焦点了。`extra/systemd/dsh-web.service`
-已经默认带上了 `--no-open`。
+如果是用上游 npm 包直接 `dsh web` 起的，可以在服务启动参数里加 `--no-open`，
+桌面端就不会跟你的 Firefox 抢焦点了。如果你自己写 systemd unit，记得把它加进
+`ExecStart`。
 
 ## 协议
 

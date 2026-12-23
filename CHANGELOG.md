@@ -10,12 +10,21 @@
   （base / done / ask / ask-faint / fail），每套 22/44 两套尺寸，共 30 张图
 - **重画托盘状态光条**：原 asar 里的状态帧全部是同一张图，导致"呼吸灯条"无视觉
   变化；现在不同皮肤+不同状态都有真实可辨的差异（绿/黄/红顶部色条）
-- **傻瓜式自启 / 自动安装**：探测失败时依次尝试 systemd → 直接启动 → npm 安装 →
-  pkexec 提权安装 → 等待就绪。错误页 (`error.html`) 改为动态显示当前阶段、重试按钮、
-  手动安装命令一键复制
 - README 双语（中/英）
 - 贡献指南与安全策略
-- systemd 用户单元模板（`extra/systemd/`）
+- LAN 反向代理的 systemd 用户单元模板（`extra/systemd/`）
+
+### Changed
+- 桌面端不再启动、安装或重启 dsh-web 服务；服务完全由用户自行管理
+- 启动时按配置进入服务地址：0 个显示启动页，1 个直接进入，多个每次启动由用户选择
+- 服务地址支持「备注」字段；dsh 的 `?token=` 启动 token 单独拆分保存（配置权限 0600，界面掩码）
+- 认证：支持用启动 token 兑换会话 Cookie；会话轮询优先使用 Electron 会话 Cookie；
+  https 地址的 cookie authority 改为 origin
+- 托盘「重启 Harness 服务」改为「重新连接当前地址」，新增「服务地址…」入口
+- 错误页改为连接失败/认证失败提示，不再执行自动安装/启动
+- `install.sh` 移除 `--with-systemd` / `--no-launch`；不再安装/启用/重启 user 级 dsh-web，
+  也不再临时启动 dsh web 落 credentials
+- `extra/systemd/` 移除 user 级 dsh-web 单元及其 drop-in 示例
 
 ## [0.2.1-alpha.1] - 2026-09-17
 

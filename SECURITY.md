@@ -19,10 +19,13 @@
 
 ## 安全模型要点
 
-- 桌面端只加载本地 `127.0.0.1:3080`，外部链接转交系统浏览器
+- 桌面端只加载你在配置中保存的 DSH 服务地址；外部链接转交系统浏览器
 - 渲染进程 `contextIsolation + sandbox + no nodeIntegration`
-- preload 桥按白名单暴露 IPC，所有 URL 校验同源（127.0.0.1 / localhost）
-- 自认证 cookie 仅基于 `~/.dsh/.credentials.yaml` 里 DSH Web 自己写的密钥
+- preload 桥按白名单暴露 IPC；服务地址读写 IPC 仅接受 `file://` 本地页面调用
+- 服务地址与启动 token 存放在 `~/.config/dsh-desktop/config.json`（写入权限 0600），
+  界面中 token 掩码显示
+- 自认证 cookie 基于 `~/.dsh/.credentials.yaml` 里 DSH Web 自己写的密钥；
+  远端服务可使用 URL 中的启动 token 兑换会话 Cookie
 - 桌面端不会上传任何遥测
 
 ## 已知非安全问题

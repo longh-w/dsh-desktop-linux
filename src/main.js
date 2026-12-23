@@ -3,13 +3,14 @@
  * DSH Desktop — DeepSeek Harness Linux 桌面端主进程
  *
  * 功能：
- *  - 独立无边框窗口加载 DSH Web GUI（http://127.0.0.1:3080）
- *  - 托盘图标：显示/隐藏窗口、重启 Harness、退出
+ *  - 独立无边框窗口加载 DSH Web GUI（地址来自配置，可多个、可带备注/启动 token）
+ *  - 启动时按配置自动进入、选择或填写服务地址；不启动/安装/重启 dsh 服务
+ *  - 托盘图标：显示/隐藏窗口、重新连接、服务地址管理、退出
  *  - 开机自启（XDG autostart）
- *  - 服务未运行/失联时系统通知 + 引导
+ *  - 服务不可达/认证失败时加载本地错误页
  *  - 安全：contextIsolation + sandbox + 窄 preload 桥
  */
-const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, shell, Notification, session } = require('electron')
+const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, shell, Notification } = require('electron')
 const { execFile } = require('node:child_process')
 const { createHash, createHmac, randomUUID } = require('node:crypto')
 const { existsSync, mkdirSync, readFileSync, writeFileSync } = require('node:fs')
@@ -17,9 +18,8 @@ const fs = require('node:fs')
 const { dirname, join } = require('node:path')
 const os = require('node:os')
 const http = require('node:http')
+const https = require('node:https')
 
-const GUI_URL = process.env.DSH_DESKTOP_URL || 'http://127.0.0.1:3080'
-const SERVICE = process.env.DSH_DESKTOP_SERVICE || 'dsh-web'
 const AUTOSTART_DIR = join(os.homedir(), '.config', 'autostart')
 const AUTOSTART_FILE = join(AUTOSTART_DIR, 'dsh-desktop.desktop')
 const APP_CONFIG_DIR = join(os.homedir(), '.config', 'dsh-desktop')
@@ -34,19 +34,90 @@ const VALID_SKINS = ['blue', 'black', 'white']
 const DEFAULT_SKIN = 'blue'
 let currentSkin = DEFAULT_SKIN
 
-function loadSkinFromDisk() {
+// ---------- 配置：皮肤 + 服务地址 ----------
+// 每个服务条目 { url, remark, token }：
+//  - url 是不含启动 token 的地址（保留路径和其它查询参数）
+//  - token 是从 dsh web 打印的 ?token=… 里拆出来的启动 token（可选）
+//  - remark 是用户备注（可选）
+let rawConfig = {}
+let services = []
+let currentService = null
+
+/** 规范化单个服务地址；仅接受 http/https。保留路径（含末尾斜杠）。失败返回 null。 */
+function normalizeServiceUrl(raw) {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 2048) return null
+  let u
+  try { u = new URL(trimmed) } catch (e) { return null }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null
+  if (!u.hostname) return null
+  u.hash = ''
+  return u.toString()
+}
+
+/** 把用户粘贴的 URL（可能带 ?token=）拆成 { url, token }。 */
+function splitServiceInput(rawUrl, rawToken) {
+  const url = normalizeServiceUrl(rawUrl)
+  if (url === null) return null
+  const u = new URL(url)
+  let token = typeof rawToken === 'string' ? rawToken.trim() : ''
+  if (token.length > 4096) token = token.slice(0, 4096)
+  const embedded = u.searchParams.getAll('token')
+  if (embedded.length > 0) {
+    // URL 里带了 token 时以 URL 为准（用户粘贴新地址即更新 token）
+    token = embedded[embedded.length - 1].slice(0, 4096)
+    u.searchParams.delete('token')
+  }
+  return { url: u.toString(), token }
+}
+
+/** 校验并规范化一个条目；失败返回 { error }。 */
+function normalizeService(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return { error: '条目格式无效' }
+  const parsed = splitServiceInput(entry.url, entry.token)
+  if (parsed === null) return { error: `无效的服务地址: ${String(entry.url ?? '')}` }
+  const remark = typeof entry.remark === 'string' ? entry.remark.trim().slice(0, 200) : ''
+  return { entry: { url: parsed.url, remark, token: parsed.token } }
+}
+
+/** 规范化服务列表（按 URL 去重，同 URL 后者覆盖前者）。任何一项非法则整体报错。 */
+function normalizeServices(list) {
+  if (!Array.isArray(list)) return { services: [], error: 'services 必须是数组' }
+  if (list.length > 50) return { services: [], error: '服务地址数量过多（最多 50 个）' }
+  const out = []
+  const indexByUrl = new Map()
+  for (let i = 0; i < list.length; i++) {
+    const result = normalizeService(list[i])
+    if (result.error) return { services: out, error: `第 ${i + 1} 项${result.error}` }
+    const entry = result.entry
+    if (indexByUrl.has(entry.url)) out[indexByUrl.get(entry.url)] = entry
+    else { indexByUrl.set(entry.url, out.length); out.push(entry) }
+  }
+  return { services: out, error: '' }
+}
+
+function loadConfigFromDisk() {
   try {
     const cfg = JSON.parse(readFileSync(APP_CONFIG_FILE, 'utf8'))
-    if (cfg && typeof cfg.skin === 'string' && VALID_SKINS.includes(cfg.skin)) {
-      currentSkin = cfg.skin
-    }
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return
+    rawConfig = cfg
+    if (typeof cfg.skin === 'string' && VALID_SKINS.includes(cfg.skin)) currentSkin = cfg.skin
+    if (Array.isArray(cfg.services)) services = normalizeServices(cfg.services).services
   } catch (e) { /* 缺文件/格式错就用默认 */ }
 }
 
-function saveSkinToDisk() {
+function saveConfigToDisk() {
   try {
     mkdirSync(APP_CONFIG_DIR, { recursive: true })
-    writeFileSync(APP_CONFIG_FILE, JSON.stringify({ skin: currentSkin }, null, 2))
+    const payload = {
+      ...rawConfig,
+      skin: currentSkin,
+      services: services.map((s) => ({ url: s.url, remark: s.remark || '', token: s.token || '' })),
+    }
+    writeFileSync(APP_CONFIG_FILE, JSON.stringify(payload, null, 2))
+    try { fs.chmodSync(APP_CONFIG_FILE, 0o600) } catch (e) { /* ignore */ }
+    rawConfig = payload
   } catch (e) { /* 写失败不影响运行 */ }
 }
 
@@ -61,11 +132,13 @@ function trayFrameName(skin, state, hiDpi) {
 }
 
 // ---------- 浏览器会话认证 ----------
-// Web 服务每次启动会生成随机启动 token（http://127.0.0.1:3080/?token=…），
-// 桌面端无法读取；但持久 cookie 用 ~/.dsh/.credentials.yaml 里的
-// client-connection/browser-session 密钥做 HMAC-SHA256 签名，桌面端可自行
-// 铸造同款 cookie 完成认证（与服务端算法一致：base64url 解码后的 32 字节
-// 作为 HMAC 密钥，cookie 名为 dsh-auth-<sha256(authority)>）。
+// dsh web 每次启动会生成随机启动 token（http://127.0.0.1:3080/?token=…）。
+// 配置里可以直接保存这个 token：加载带 ?token= 的地址时由 dsh 自己兑换成
+// 持久 cookie（默认 30 天），桌面端从 Electron 会话里复用该 cookie。
+// 另外，本机可读 ~/.dsh/.credentials.yaml 时，桌面端还能用其中的
+// client-connection/browser-session 密钥自行铸造同款 cookie（服务端算法一致：
+// base64url 解码后的 32 字节作为 HMAC 密钥，cookie 名为 dsh-auth-<sha256(authority)>），
+// 用于本机服务或本机 LAN 代理场景。
 //
 // 注意：`js-yaml` 必须作为本项目的运行时依赖安装，否则 credentials 文件
 // 无法解析，installBrowserAuth 会静默失败（降级为仅依赖 system 服务探测）。
@@ -89,6 +162,16 @@ function browserAuthSecret() {
   }
 }
 
+/** dsh 的 cookie authority 规则：http 用 host，https 用 origin。 */
+function authorityOf(url) {
+  const u = new URL(url)
+  return u.protocol === 'https:' ? u.origin : u.host
+}
+
+function cookieNameForAuthority(authority) {
+  return 'dsh-auth-' + Buffer.from(createHash('sha256').update(authority).digest()).toString('base64url')
+}
+
 /** 铸造与服务端浏览器会话同构的认证 cookie（cookie 名 + v1 载荷 + HMAC 签名）。 */
 function mintBrowserCookie(secret, authority) {
   const b64 = (b) => Buffer.from(b).toString('base64url')
@@ -101,26 +184,45 @@ function mintBrowserCookie(secret, authority) {
   const body = b64(Buffer.from(JSON.stringify(payload), 'utf8'))
   const signature = b64(createHmac('sha256', secret).update(body).digest())
   return {
-    name: 'dsh-auth-' + b64(createHash('sha256').update(authority).digest()),
+    name: cookieNameForAuthority(authority),
     value: `v1.${body}.${signature}`,
   }
 }
 
-/** 在目标 session 里写入认证 cookie；读取不到密钥时静默跳过（维持旧行为）。 */
-async function installBrowserAuth(ses) {
+/** 在本机 credentials 可读时，为目标服务地址自行写入认证 cookie；
+ *  远端服务签不同密钥时该 cookie 会被忽略，由服务端 token 兑换/会话 cookie 接管。 */
+async function installBrowserAuth(ses, service) {
   const secret = browserAuthSecret()
-  if (secret === undefined) return
+  if (secret === undefined || !service) return
   try {
-    const authority = new URL(GUI_URL).host
+    const authority = authorityOf(service.url)
     const cookie = mintBrowserCookie(secret, authority)
     await ses.cookies.set({
-      url: GUI_URL,
+      url: service.url,
       name: cookie.name,
       value: cookie.value,
       httpOnly: true,
       path: '/',
+      secure: service.url.startsWith('https:'),
     })
   } catch (e) { /* 保持可启动，认证失败时回落旧流程 */ }
+}
+
+/** 取当前服务可用的认证 cookie：优先 Electron 会话里服务签发的 cookie，
+ *  再回退到本机自签（兼容本机服务与 LAN 代理）。 */
+async function getAuthCookie(service) {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      const name = cookieNameForAuthority(authorityOf(service.url))
+      const cookies = await mainWindow.webContents.session.cookies.get({ url: service.url })
+      const found = cookies.find((c) => c.name === name && c.value)
+      if (found) return { name: found.name, value: found.value }
+    }
+  } catch (e) { /* fall through */ }
+  const secret = browserAuthSecret()
+  if (secret === undefined || typeof load !== 'function') return null
+  try { return mintBrowserCookie(secret, authorityOf(service.url)) }
+  catch (e) { return null }
 }
 
 let mainWindow = null
@@ -253,37 +355,51 @@ function traySignal(kind) {
 // 检测：是否有会话在运行（绿条呼吸）、是否在等用户（黄条）、运行→结束（绿闪）。
 const SESSION_POLL_MS = 2000
 
-/** 发起一个 gateway RPC 调用；服务不可达/无密钥返回 null。
+/** 在服务挂载路径下拼出 /api/<method> 端点（保留 URL 里的挂载路径）。 */
+function apiEndpoint(baseUrl, method) {
+  const u = new URL(baseUrl)
+  if (!u.pathname.endsWith('/')) u.pathname += '/'
+  u.pathname += 'api/' + method
+  return u.toString()
+}
+
+/** 发起一个 gateway RPC 调用；服务不可达/无可用 cookie 返回 null。
  *  opts.skipRequest=true 时不注入通用 _request 参数（部分端点不接受）。 */
 function rpcCall(method, args, opts) {
   return new Promise((resolve) => {
-    const secret = browserAuthSecret()
-    if (secret === undefined || typeof load !== 'function') return resolve(null)
-    const cookie = mintBrowserCookie(secret, new URL(GUI_URL).host)
-    const merged = (opts && opts.skipRequest) ? (args || {}) : Object.assign({ _request: {} }, args || {})
-    const body = JSON.stringify({
-      type: 'client-request',
-      rpcId: randomUUID(),
-      method,
-      payload: { args: merged },
-    })
-    const req = http.request(new URL(GUI_URL + '/api/' + method), {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        Cookie: `${cookie.name}=${cookie.value}`,
-      },
-    }, (res) => {
-      let data = ''
-      res.on('data', (c) => { data += c })
-      res.on('end', () => {
-        try { resolve(JSON.parse(data)) } catch (e) { resolve(null) }
+    const service = currentService
+    if (!service) return resolve(null)
+    getAuthCookie(service).then((cookie) => {
+      if (!cookie) return resolve(null)
+      const merged = (opts && opts.skipRequest) ? (args || {}) : Object.assign({ _request: {} }, args || {})
+      const body = JSON.stringify({
+        type: 'client-request',
+        rpcId: randomUUID(),
+        method,
+        payload: { args: merged },
       })
-    })
-    req.on('error', () => resolve(null))
-    req.setTimeout(4000, () => { req.destroy(); resolve(null) })
-    req.write(body)
-    req.end()
+      let target
+      try { target = new URL(apiEndpoint(service.url, method)) }
+      catch (e) { return resolve(null) }
+      const transport = target.protocol === 'https:' ? https : http
+      const req = transport.request(target, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          Cookie: `${cookie.name}=${cookie.value}`,
+        },
+      }, (res) => {
+        let data = ''
+        res.on('data', (c) => { data += c })
+        res.on('end', () => {
+          try { resolve(JSON.parse(data)) } catch (e) { resolve(null) }
+        })
+      })
+      req.on('error', () => resolve(null))
+      req.setTimeout(4000, () => { req.destroy(); resolve(null) })
+      req.write(body)
+      req.end()
+    }).catch(() => resolve(null))
   })
 }
 
@@ -388,6 +504,7 @@ const sessionPoll = { init: false, runningIds: new Set(), asOfSeqOf: new Map(), 
  */
 async function sessionPollTick() {
   if (!tray || trayImages === null) return
+  if (!currentService) return
   const st = await fetchSessionState()
   if (st === null) return // 服务不可达：保持当前显示，等下轮
 
@@ -470,8 +587,12 @@ function startSessionPolling() {
 }
 
 // ---------- 工具 ----------
-function probe(cb) {
-  const req = http.get(GUI_URL, { timeout: 1500 }, (res) => {
+/** 探测服务可达性（任意 HTTP 响应 < 500 都算可达；401/403 由页面加载后处理）。 */
+function probe(url, cb) {
+  let parsed
+  try { parsed = new URL(url) } catch (e) { cb(false); return }
+  const transport = parsed.protocol === 'https:' ? https : http
+  const req = transport.get(parsed, { timeout: 1500 }, (res) => {
     res.resume()
     cb(res.statusCode >= 200 && res.statusCode < 500)
   })
@@ -479,161 +600,146 @@ function probe(cb) {
   req.on('timeout', () => { req.destroy(); cb(false) })
 }
 
-function probeOnce() {
+function probeOnce(url) {
   return new Promise((resolve) => {
-    probe((ok) => resolve(ok))
+    probe(url, (ok) => resolve(ok))
   })
 }
 
-/** 查命令是否在 PATH。 */
-function which(cmd) {
-  return new Promise((resolve) => {
-    execFile('which', [cmd], (err, stdout) => {
-      resolve(!err && stdout.toString().trim().length > 0)
-    })
-  })
+// ---------- 错误页状态 ----------
+// 错误页（src/error.html）通过 preload 订阅这个快照。
+let viewState = {
+  phase: 'idle', message: '', lastError: '',
+  url: '', remark: '', statusCode: 0, authFailed: false,
 }
 
-// ---------- 服务自启 / 安装阶段机 ----------
-// 状态广播给错误页（src/error.html），让用户看到当前正在做什么。
-// 阶段：idle → starting-systemd → starting-direct → checking-cli
-//      → installing → installing-priv → waiting → ready / failed
-let installState = { phase: 'idle', message: '', attempts: 0, lastError: '', manualSteps: [], startedAt: 0 }
-const setInstallState = (patch) => {
-  installState = { ...installState, ...patch, startedAt: installState.startedAt || Date.now() }
+function broadcastViewState() {
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('dsh:install-state', installState)
+    mainWindow.webContents.send('dsh:install-state', viewState)
   }
-  notify('DSH Desktop', installState.message || installState.phase)
 }
 
-const MANUAL_INSTALL_STEPS = [
-  '# 推荐：官方 npm 包',
-  'npm install -g @deepseek-ai/dsh',
-  '',
-  '# 或 pnpm',
-  'pnpm add -g @deepseek-ai/dsh',
-  '',
-  '# 或 yarn',
-  'yarn global add @deepseek-ai/dsh',
-  '',
-  '# 装完手动起服务',
-  'dsh web',
-]
-
-/** 阶段机入口：依次尝试 systemd → 直接启动 → 安装 → 提权安装。 */
-function startOrInstall() {
-  setInstallState({ phase: 'starting-systemd', message: `正在启动 ${SERVICE} 服务…` })
-  execFile('systemctl', ['--user', 'start', SERVICE], (sysErr) => {
-    if (!sysErr) {
-      setInstallState({ phase: 'waiting', message: '等待服务就绪…' })
-      return waitForServiceReady()
-    }
-    startOrInstall_direct()
-  })
-}
-
-function startOrInstall_direct() {
-  setInstallState({ phase: 'checking-cli', message: '查找 dsh 命令…' })
-  which('dsh').then((found) => {
-    if (found) {
-      setInstallState({ phase: 'starting-direct', message: '直接启动 dsh web…' })
-      const child = execFile('dsh', ['web'], { detached: true, stdio: 'ignore' })
-      child.on('error', (err) => {
-        setInstallState({
-          phase: 'failed',
-          message: 'dsh 命令已存在但启动失败',
-          lastError: String(err && err.message || err),
-          manualSteps: MANUAL_INSTALL_STEPS,
-        })
-      })
-      child.unref()
-      setInstallState({ phase: 'waiting', message: '等待服务就绪…' })
-      return waitForServiceReady()
-    }
-    startOrInstall_install(false)
-  })
-}
-
-function startOrInstall_install(usePriv) {
-  const phase = usePriv ? 'installing-priv' : 'installing'
-  const cmd = usePriv ? 'pkexec' : 'npm'
-  const args = usePriv
-    ? ['npm', 'install', '-g', '@deepseek-ai/dsh']
-    : ['install', '-g', '@deepseek-ai/dsh']
-  setInstallState({
-    phase,
-    message: usePriv ? '需要管理员权限，正在安装 dsh…' : '正在通过 npm 安装 dsh…',
-  })
-
-  const child = execFile(cmd, args, { env: { ...process.env, NPM_CONFIG_FUND: 'false' } })
-  let stderrBuf = ''
-  child.stderr.on('data', (b) => { stderrBuf += b.toString() })
-  child.on('error', (err) => {
-    // pkexec 不存在 / 取消授权等
-    if (!usePriv) {
-      // 试一次提权安装
-      return startOrInstall_install(true)
-    }
-    setInstallState({
-      phase: 'failed',
-      message: '自动安装失败',
-      lastError: String(err && err.message || err),
-      manualSteps: MANUAL_INSTALL_STEPS,
-    })
-  })
-  child.on('close', (code) => {
-    if (code === 0) {
-      setInstallState({ phase: 'starting-direct', message: '安装完成，启动服务…' })
-      const web = execFile('dsh', ['web'], { detached: true, stdio: 'ignore' })
-      web.unref()
-      setInstallState({ phase: 'waiting', message: '等待服务就绪…' })
-      return waitForServiceReady()
-    }
-    // npm 失败（通常是 EACCES / 权限不足）
-    if (!usePriv) {
-      return startOrInstall_install(true)
-    }
-    setInstallState({
-      phase: 'failed',
-      message: '自动安装失败（提权安装仍失败）',
-      lastError: stderrBuf.split('\n').filter(Boolean).slice(-3).join('\n'),
-      manualSteps: MANUAL_INSTALL_STEPS,
-    })
-  })
-}
-
-/** 周期性探测，直到服务通或超过 WAIT_TIMEOUT_MS。 */
-const WAIT_TIMEOUT_MS = 60_000
-const WAIT_INTERVAL_MS = 1500
-function waitForServiceReady() {
-  const start = Date.now()
-  const tick = () => {
-    probeOnce().then((ok) => {
-      if (ok) {
-        setInstallState({ phase: 'ready', message: '服务已就绪' })
-        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL(GUI_URL)
-        return
-      }
-      if (Date.now() - start >= WAIT_TIMEOUT_MS) {
-        setInstallState({
-          phase: 'failed',
-          message: '服务启动超时',
-          lastError: `${WAIT_TIMEOUT_MS / 1000}s 内未收到响应`,
-          manualSteps: MANUAL_INSTALL_STEPS,
-        })
-        return
-      }
-      setTimeout(tick, WAIT_INTERVAL_MS)
-    })
+function showErrorPage({ message, detail, statusCode = 0, authFailed = false }) {
+  const service = currentService
+  viewState = {
+    phase: 'failed',
+    message: message || '无法连接 DSH 服务',
+    lastError: detail || '',
+    url: service ? service.url : '',
+    remark: service ? (service.remark || '') : '',
+    statusCode: Number(statusCode) || 0,
+    authFailed: Boolean(authFailed),
   }
-  setTimeout(tick, WAIT_INTERVAL_MS)
+  broadcastViewState()
+  endSessionPolling()
+  resetTrayState()
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.loadFile(join(__dirname, 'error.html')).catch(() => {})
+  }
 }
 
-/** 服务正在启动 / 重启 / 安装中：页面加载失败不应切到错误页，
- *  交给 waitForServiceReady 轮询恢复（避免重启瞬间误显示错误页）。 */
-function serviceBusy() {
-  return ['starting-systemd', 'starting-direct', 'checking-cli', 'installing', 'installing-priv', 'waiting', 'restarting'].includes(installState.phase)
+// ---------- 服务地址加载 / 选择 ----------
+let enterSeq = 0
+
+/** 组装最终加载地址（把拆出去的 token 拼回 ?token=）。 */
+function composeServiceUrl(service) {
+  try {
+    const u = new URL(service.url)
+    if (service.token) u.searchParams.set('token', service.token)
+    return u.toString()
+  } catch (e) { return '' }
+}
+
+function isSameOrigin(a, b) {
+  try {
+    const ua = new URL(a)
+    const ub = new URL(b)
+    return ua.protocol === ub.protocol && ua.host === ub.host
+  } catch (e) { return false }
+}
+
+function resetTrayState() {
+  stopPulse()
+  clearFlashTimer()
+  askActive = false
+  failHeld = false
+  if (tray && !tray.isDestroyed() && trayImages) {
+    tray.setImage(trayImages.base)
+    tray.setToolTip('DSH Desktop — DeepSeek Harness')
+  }
+}
+
+function endSessionPolling() {
+  if (typeof stopSessionPolling === 'function') {
+    stopSessionPolling()
+    stopSessionPolling = null
+  }
+}
+
+function startSessionPollingNow() {
+  endSessionPolling()
+  stopSessionPolling = startSessionPolling()
+}
+
+function resetSessionPollState() {
+  sessionPoll.init = false
+  sessionPoll.runningIds = new Set()
+  sessionPoll.asOfSeqOf = new Map()
+  sessionPoll.ask = false
+}
+
+function openLauncher() {
+  enterSeq++
+  currentService = null
+  endSessionPolling()
+  resetSessionPollState()
+  resetTrayState()
+  viewState = { phase: 'idle', message: '', lastError: '', url: '', remark: '', statusCode: 0, authFailed: false }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.loadFile(join(__dirname, 'launcher.html')).catch(() => {})
+  }
+}
+
+/** 进入一个服务地址：探测可达后加载 GUI；不可达时显示错误页。
+ *  不会尝试启动/安装任何 dsh 服务。 */
+async function enterService(service) {
+  if (!service) return
+  const seq = ++enterSeq
+  currentService = service
+  endSessionPolling()
+  resetSessionPollState()
+  resetTrayState()
+  viewState = { phase: 'waiting', message: '正在连接…', lastError: '', url: service.url, remark: service.remark || '', statusCode: 0, authFailed: false }
+  broadcastViewState()
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  try { await installBrowserAuth(mainWindow.webContents.session, service) } catch (e) { /* ignore */ }
+  const ok = await probeOnce(service.url)
+  if (seq !== enterSeq) return // 已被新的选择取代
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  if (!ok) {
+    showErrorPage({ message: '无法连接到 DSH 服务', detail: `无法连接 ${service.url}` })
+    return
+  }
+  const target = composeServiceUrl(service)
+  if (!target) {
+    showErrorPage({ message: '服务地址无效', detail: service.url })
+    return
+  }
+  mainWindow.loadURL(target).catch(() => {})
+  startSessionPollingNow()
+}
+
+/** 启动路由：0 个地址 → 启动页；1 个 → 直接进入；多个 → 每次启动都让用户选择。
+ *  DSH_DESKTOP_URL 环境变量仍作为单次指定地址（兼容旧用法）。 */
+function bootRouting() {
+  const envUrl = process.env.DSH_DESKTOP_URL
+  if (typeof envUrl === 'string' && envUrl.trim()) {
+    const parsed = normalizeService({ url: envUrl })
+    if (parsed.entry) { enterService(parsed.entry); return }
+  }
+  if (services.length === 0) { openLauncher(); return }
+  if (services.length === 1) { enterService(services[0]); return }
+  openLauncher()
 }
 
 function notify(title, body) {
@@ -645,6 +751,7 @@ function notify(title, body) {
 function showWindow() {
   if (!mainWindow || mainWindow.isDestroyed()) {
     createWindow()
+    bootRouting()
   }
   if (mainWindow.isMinimized()) mainWindow.restore()
   mainWindow.show()
@@ -686,48 +793,39 @@ function createWindow() {
     if (url.startsWith('http')) shell.openExternal(url)
     return { action: 'deny' }
   })
+  // 同源导航放行（包括 dsh 的 /?token=… → ./ 303 跳转）；其它源交给系统浏览器。
   mainWindow.webContents.on('will-navigate', (e, url) => {
-    if (url.startsWith(GUI_URL)) return
+    if (currentService && isSameOrigin(url, currentService.url)) return
     e.preventDefault()
     if (url.startsWith('http')) shell.openExternal(url)
   })
 
-  // 加载失败（服务没起）→ 加载本地错误页；但服务正在启动/重启中时
-  // 不切错误页（交给 waitForServiceReady 轮询恢复，避免误显示）。
-  mainWindow.webContents.on('did-fail-load', (_e, code, desc) => {
-    if (code === -3) return // ERR_ABORTED 忽略
-    if (!mainWindow) return
-    if (serviceBusy()) return
-    if (installState.phase === 'idle') {
-      // GUI URL 直接崩了（不是启动场景）。给错误页一个明确状态。
-      setInstallState({
-        phase: 'failed',
-        message: '服务连接失败',
-        lastError: `did-fail-load: ${desc || code}`,
-        manualSteps: MANUAL_INSTALL_STEPS,
+  // GUI 返回认证/栅栏错误（401/403）→ 显示错误页（提示更新 token / trusted-host）。
+  mainWindow.webContents.on('did-navigate', (_e, url, httpResponseCode) => {
+    if (!currentService) return
+    if (url.startsWith('file://')) return
+    if (!isSameOrigin(url, currentService.url)) return // 过期/非当前服务的导航
+    if (httpResponseCode === 401 || httpResponseCode === 403) {
+      showErrorPage({
+        message: httpResponseCode === 401 ? '认证失败（HTTP 401）' : '访问被拒绝（HTTP 403）',
+        detail: `目标地址返回 HTTP ${httpResponseCode}`,
+        statusCode: httpResponseCode,
+        authFailed: httpResponseCode === 401,
       })
     }
-    mainWindow.loadFile(join(__dirname, 'error.html'))
   })
 
-  // 先铸造认证 cookie（读取失败则跳过，回落旧行为），再探测/加载 GUI。
-  installBrowserAuth(mainWindow.webContents.session)
-
-  probe((ok) => {
-    if (ok) {
-      mainWindow.loadURL(GUI_URL)
-    } else {
-      // 阶段机：systemd → 直接启动 → 安装（必要时提权）→ 等待就绪。
-      // 失败时错误页会显示手动安装步骤与失败摘要。
-      startOrInstall()
-      // 先把状态缓存到 mainWindow.webContents，错误页加载后即可读取
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('dsh:install-state', installState)
-      }
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.loadFile(join(__dirname, 'error.html'))
-      }
-    }
+  // 加载失败（服务没起 / 网络错误）→ 加载本地错误页；不自动启动任何服务。
+  mainWindow.webContents.on('did-fail-load', (_e, code, desc, validatedURL) => {
+    if (code === -3) return // ERR_ABORTED 忽略
+    if (!mainWindow) return
+    if (!currentService) return
+    if (validatedURL && validatedURL.startsWith('file://')) return
+    if (validatedURL && !isSameOrigin(validatedURL, currentService.url)) return // 过期导航
+    showErrorPage({
+      message: '无法连接 DSH 服务',
+      detail: `加载失败：${desc || code}`,
+    })
   })
 }
 
@@ -743,7 +841,7 @@ function createTray() {
     if (name === currentSkin) return
     if (!VALID_SKINS.includes(name)) return
     currentSkin = name
-    saveSkinToDisk()
+    saveConfigToDisk()
     stopPulse()
     clearFlashTimer()
     trayImages = buildTrayImages()
@@ -758,16 +856,16 @@ function createTray() {
   function buildMenuTemplate() {
     return [
       { label: '打开 DSH Desktop', click: showWindow },
-      { label: '重启 Harness 服务', click: () => {
-          notify('DSH Desktop', '正在重启 Harness 服务…')
-          // 置为 restarting：did-fail-load 期间不会切错误页，交给轮询恢复。
-          installState = { phase: 'restarting', message: '正在重启服务…', attempts: 0, lastError: '', manualSteps: [], startedAt: 0 }
-          execFile('systemctl', ['--user', 'restart', SERVICE], () => {
-            setInstallState({ phase: 'waiting', message: '等待服务就绪…' })
-            waitForServiceReady()
-            installBrowserAuth(mainWindow && mainWindow.webContents.session)
-          })
+      { label: '重新连接当前地址', click: () => {
+          showWindow()
+          if (currentService) {
+            notify('DSH Desktop', `正在重新连接 ${currentService.remark || currentService.url}…`)
+            enterService(currentService)
+          } else {
+            openLauncher()
+          }
         } },
+      { label: '服务地址…', click: () => { showWindow(); openLauncher() } },
       { type: 'separator' },
       { label: '图标皮肤', submenu: VALID_SKINS.map((skin) => ({
         label: skinLabel(skin),
@@ -838,24 +936,67 @@ X-KDE-autostart-phase=1
 }
 
 // ---------- IPC ----------
+/** 只允许本地页面（启动页 / 错误页，file://）读写服务地址配置，
+ *  防止远端 GUI 页面反过来改配置或跳转地址。 */
+function isLocalSender(event) {
+  try {
+    const url = event.senderFrame?.url || event.sender?.getURL?.() || ''
+    return url.startsWith('file://')
+  } catch (e) { return false }
+}
+
 ipcMain.handle('dsh:version', () => app.getVersion())
 ipcMain.handle('dsh:open-external', (_e, url) => {
   if (typeof url === 'string' && url.startsWith('http')) shell.openExternal(url)
 })
-// 错误页订阅安装/启动阶段；state 是 main 当前快照
-ipcMain.handle('dsh:install-state', () => installState)
-// 错误页"重试"按钮：先探测；服务其实已通就直接加载 GUI，
-// 否则走一遍完整阶段机（systemd → 直接启动 → 安装 → 提权）。
-ipcMain.handle('dsh:retry-start', () => {
-  installState = { phase: 'idle', message: '', attempts: 0, lastError: '', manualSteps: [], startedAt: 0 }
-  probeOnce().then((ok) => {
-    if (ok) {
-      setInstallState({ phase: 'ready', message: '服务已就绪' })
-      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadURL(GUI_URL)
-    } else {
-      startOrInstall()
-    }
-  })
+// 错误页订阅状态；state 是 main 当前快照
+ipcMain.handle('dsh:install-state', () => viewState)
+
+// 启动页：读取已保存的服务地址（含 token；只在本地页面暴露）
+ipcMain.handle('dsh:services-get', (event) => {
+  if (!isLocalSender(event)) return { ok: false, error: 'forbidden' }
+  return { ok: true, services: services.map((s) => ({ ...s })) }
+})
+
+// 启动页：保存服务地址列表；可选的 enterUrl 表示保存后直接进入该地址
+ipcMain.handle('dsh:services-save', (event, payload) => {
+  if (!isLocalSender(event)) return { ok: false, error: 'forbidden' }
+  const result = normalizeServices(payload?.services)
+  if (result.error) return { ok: false, error: result.error }
+  services = result.services
+  saveConfigToDisk()
+  let toEnter = null
+  if (typeof payload?.enterUrl === 'string' && payload.enterUrl.trim()) {
+    const parsed = splitServiceInput(payload.enterUrl, '')
+    if (parsed) toEnter = services.find((s) => s.url === parsed.url) || null
+  }
+  if (toEnter) setImmediate(() => { enterService(toEnter) })
+  return { ok: true, services: services.map((s) => ({ ...s })), entering: Boolean(toEnter) }
+})
+
+// 启动页：进入列表中已保存的某个地址
+ipcMain.handle('dsh:service-enter', (event, payload) => {
+  if (!isLocalSender(event)) return { ok: false, error: 'forbidden' }
+  const url = normalizeServiceUrl(payload?.url)
+  if (url === null) return { ok: false, error: '无效的服务地址' }
+  const target = services.find((s) => s.url === url)
+  if (!target) return { ok: false, error: '该服务地址尚未保存' }
+  enterService(target)
+  return { ok: true }
+})
+
+// 错误页/托盘：回到启动页
+ipcMain.handle('dsh:open-launcher', (event) => {
+  if (!isLocalSender(event)) return false
+  openLauncher()
+  return true
+})
+
+// 错误页"重试"：只重新探测并加载当前地址，不启动任何服务。
+ipcMain.handle('dsh:retry-start', (event) => {
+  if (!isLocalSender(event)) return false
+  if (currentService) enterService(currentService)
+  else openLauncher()
   return true
 })
 
@@ -928,8 +1069,8 @@ ipcMain.on('dsh:signal', (_e, kind) => {
 })
 
 // ---------- 生命周期 ----------
-// 启动前先读用户配置（皮肤等），让 createTray() 直接用对的资源。
-loadSkinFromDisk()
+// 启动前先读用户配置（皮肤、服务地址），让 createTray() 直接用对的资源。
+loadConfigFromDisk()
 
 const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) {
@@ -939,8 +1080,8 @@ if (!gotLock) {
   app.whenReady().then(() => {
     createTray()
     createWindow()
-    // 轮询会话状态驱动托盘呼吸灯（服务不可达时自动静默，等 ready 后再恢复）
-    stopSessionPolling = startSessionPolling()
+    // 0 个地址 → 启动页；1 个 → 直接进入；多个 → 每次启动由用户选择
+    bootRouting()
     app.on('activate', () => showWindow())
   })
   app.on('window-all-closed', () => { /* 保持托盘常驻，不退出 */ })
